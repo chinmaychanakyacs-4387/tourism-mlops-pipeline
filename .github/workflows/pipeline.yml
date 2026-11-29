@@ -1,0 +1,119 @@
+# Stage 5 - MLOps pipeline (GitHub Actions)
+# Runs the full ML workflow automatically on every push to main:
+#   1. data-registration  -> validate and register the dataset
+#   2. data-preparation   -> clean, split, pass train/test on as an artifact
+#   3. model-training     -> tune + track with MLflow, commit best model to main
+name: Tourism MLOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:        # also allows a manual "Run workflow" button
+
+permissions:
+  contents: write           # lets the pipeline push the trained model back to main
+
+jobs:
+  data-registration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-pipeline.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-pipeline.txt
+
+      - name: Validate and register dataset
+        run: python src/data_register.py
+
+      - name: Upload registration record
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-registry
+          path: data/registry.json
+
+  data-preparation:
+    needs: data-registration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-pipeline.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-pipeline.txt
+
+      - name: Clean data and create train/test split
+        run: python src/prep.py
+
+      - name: Upload train/test splits as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: train-test-splits
+          path: data/processed/
+
+  model-training:
+    needs: data-preparation
+    runs-on: ubuntu-latest
+    env:
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-pipeline.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-pipeline.txt
+
+      - name: Download train/test splits from previous job
+        uses: actions/download-artifact@v4
+        with:
+          name: train-test-splits
+          path: data/processed/
+
+      - name: Tune, track (MLflow) and evaluate models
+        run: python src/train.py
+
+      - name: Upload MLflow tracking database
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-tracking
+          path: mlflow.db
+
+      - name: Publish results to the run summary
+        run: |
+          echo "## Best model results" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat model/metrics.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit best model to main branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add model/
+          if git diff --staged --quiet; then
+            echo "Model unchanged - nothing to commit."
+          else
+            git commit -m "Pipeline: update best model [skip ci]"
+            git push origin HEAD:main
+          fi
